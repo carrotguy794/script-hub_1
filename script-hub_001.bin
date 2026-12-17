@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Script Hub</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px 16px 48px; background: #14161a; color: #e8e8ea; font: 15px/1.5 system-ui, sans-serif; }
+  h1 { text-align: center; margin: 0 0 24px; font-size: 26px; }
+  .card { max-width: 820px; margin: 0 auto 20px; background: #1d2026; border: 1px solid #2c3038; border-radius: 12px; padding: 16px; }
+  .head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+  .head h2 { margin: 0; font-size: 18px; }
+  button { background: #81b64c; color: #10140a; border: 0; border-radius: 8px; padding: 8px 16px; font: 600 14px system-ui, sans-serif; cursor: pointer; }
+  button:active { transform: scale(0.97); }
+  button.done { background: #4c9ab6; }
+  pre { margin: 0; max-height: 220px; overflow: auto; background: #0f1114; border: 1px solid #2c3038; border-radius: 8px; padding: 12px; font: 12px/1.45 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-all; }
+</style>
+</head>
+<body>
+<h1>Script Hub</h1>
+<div id="list"></div>
+
+<script type="text/plain" id="s-chess">(async () => {
+  if (window.__sfHint) window.__sfHint.stop();
+
+  const CONFIG = {
+    movetime: 1000,
+    skill: 20,
+    pollMs: 150,
+    showForOpponent: false,
+    arrowColor: 'rgba(255, 170, 0, 0.85)',
+    opponentArrowColor: 'rgba(80, 160, 255, 0.75)',
+    engineUrl: 'https://cdnjs.cloudflare.com/ajax/libs/stockfish.js/10.0.2/stockfish.js',
+    chessJsUrl: 'https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js',
+  };
+  const log = (...a) => console.log('%c[SF]', 'color:#81b64c;font-weight:bold', ...a);
+  const START = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+  const key = fen => fen.split(' ').slice(0, 2).join(' ');
+
+  // ---------- Engine ----------
+  log('Loading Stockfish…');
+  const src = await (await fetch(CONFIG.engineUrl)).text();
+  const engine = new Worker(URL.createObjectURL(new Blob([src], { type: 'application/javascript' })));
+  let pending = null, lastScore = null;
+  engine.onmessage = e => {
+    const line = typeof e.data === 'string' ? e.data : '';
+    const m = line.match(/score (cp|mate) (-?\d+)/);
+    if (m) lastScore = { type: m[1], value: +m[2] };
+    if (line.startsWith('bestmove') && pending) {
+      const resolve = pending; pending = null;
+      resolve({ move: line.split(' ')[1], score: lastScore });
+    }
+  };
+  const send = cmd => engine.postMessage(cmd);
+  send('uci');
+  send(`setoption name Skill Level value ${CONFIG.skill}`);
+  send('isready');
+  const analyse = fen => new Promise(resolve => {
+    pending = resolve; lastScore = null;
+    send('position fen ' + fen);
+    send('go movetime ' + CONFIG.movetime);
+  });
+
+  // ---------- chess.js (SAN names + PGN) ----------
+  let Chess = null;
+  try {
+    const cjs = await (await fetch(CONFIG.chessJsUrl)).text();
+    Chess = new Function('define', 'exports', 'module', cjs + '\nreturn Chess;')();
+  } catch (e) {
+    console.warn('[SF] chess.js failed to load; moves will be shown in e2e4 form.', e);
+  }
+  let tracker = Chess ? new Chess() : null;
+
+  // ---------- Reading the board ----------
+  const getBoard = () => document.querySelector('wc-chess-board, chess-board');
+
+  function myColor() {
+    const b = getBoard();
+    try { const p = b.game.getPlayingAs(); if (p === 1) return 'w'; if (p === 2) return 'b'; } catch {}
+    return b.classList.contains('flipped') ? 'b' : 'w';
+  }
+
+  function fenFromDom(b) {
+    const grid = Array.from({ length: 8 }, () => Array(8).fill(null));
+    const sqOf = el => (el.className.match(/square-(\d)(\d)/) || []).slice(1).map(Number);
+    b.querySelectorAll('.piece').forEach(el => {
+      const t = (el.className.match(/\b([wb][pnbrqk])\b/) || [])[1];
+      const [f, r] = sqOf(el);
+      if (!t || !f) return;
+      grid[8 - r][f - 1] = t[0] === 'w' ? t[1].toUpperCase() : t[1];
+    });
+    const rows = grid.map(row => {
+      let s = '', n = 0;
+      for (const c of row) { if (!c) n++; else { if (n) s += n; n = 0; s += c; } }
+      return s + (n || '');
+    }).join('/');
+    let turn = 'w';
+    b.querySelectorAll('.highlight').forEach(h => {
+      const [f, r] = sqOf(h);
+      const p = f && grid[8 - r][f - 1];
+      if (p) turn = p === p.toUpperCase() ? 'b' : 'w';
+    });
+    let c = '';
+    if (grid[7][4] === 'K') { if (grid[7][7] === 'R') c += 'K'; if (grid[7][0] === 'R') c += 'Q'; }
+    if (grid[0][4] === 'k') { if (grid[0][7] === 'r') c += 'k'; if (grid[0][0] === 'r') c += 'q'; }
+    return `${rows} ${turn} ${c || '-'} - 0 1`;
+  }
+
+  function getFEN() {
+    const b = getBoard();
+    if (!b) return null;
+    try { const f = b.game.getFEN(); if (f) return f; } catch {}
+    return fenFromDom(b);
+  }
+
+  const gameOver = () => {
+    const b = getBoard();
+    try { if (b.game.isGameOver()) return true; } catch {}
+    return !!document.querySelector('.game-over-modal-content, .modal-game-over-component, [class*="game-over"]');
+  };
+
+  function syncTracker(fen) {
+    if (!tracker || !fen) return;
+    const target = key(fen);
+    if (key(tracker.fen()) === target) return;
+    if (target === key(START)) { tracker = new Chess(); return; }
+    const tryMoves = depth => {
+      for (const m of tracker.moves({ verbose: true })) {
+        tracker.move(m);
+        if (key(tracker.fen()) === target) return true;
+        if (depth > 1 && tryMoves(depth - 1)) return true;
+        tracker.undo();
+      }
+      return false;
+    };
+    if (tryMoves(1) || tryMoves(2)) return;
+    try { tracker = new Chess(fen); } catch { tracker = null; }
+  }
+
+  function toSAN(fen, uci) {
+    if (!Chess) return uci;
+    try {
+      const c = new Chess(fen);
+      const m = c.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] || 'q' });
+      return m ? m.san : uci;
+    } catch { return uci; }
+  }
+
+  function scoreText(score, sideToMove) {
+    if (!score) return '';
+    const sign = sideToMove === 'w' ? 1 : -1;
+    if (score.type === 'mate') {
+      const v = score.value * sign;
+      return v > 0 ? `M${v}` : `-M${-v}`;
+    }
+    const v = (score.value * sign) / 100;
+    return (v > 0 ? '+' : '') + v.toFixed(2);
+  }
+
+  // ---------- Overlay ----------
+  const NS = 'http://www.w3.org/2000/svg';
+  const overlay = document.createElementNS(NS, 'svg');
+  overlay.setAttribute('viewBox', '0 0 8 8');
+  Object.assign(overlay.style, { position: 'fixed', pointerEvents: 'none', zIndex: 9999, display: 'none' });
+  overlay.innerHTML = `
+    <defs>
+      <marker id="sfHintHead" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="3" markerHeight="3" orient="auto">
+        <path d="M0,0 L10,5 L0,10 z" fill="context-stroke"></path>
+      </marker>
+    </defs>
+    <rect id="sfHintFrom" width="1" height="1" fill="none" stroke-width="0.06"></rect>
+    <rect id="sfHintTo"   width="1" height="1" fill="none" stroke-width="0.06"></rect>
+    <line id="sfHintLine" stroke-width="0.16" stroke-linecap="round" marker-end="url(#sfHintHead)"></line>`;
+  document.body.appendChild(overlay);
+
+  const panel = document.createElement('div');
+  Object.assign(panel.style, {
+    position: 'fixed', zIndex: 10000, pointerEvents: 'none', padding: '4px 10px', borderRadius: '6px',
+    font: 'bold 15px system-ui, sans-serif', color: '#fff', background: 'rgba(0,0,0,0.75)', display: 'none',
+  });
+  document.body.appendChild(panel);
+
+  let hint = null, visible = true;
+
+  function squareXY(sq, flipped) {
+    const f = sq.charCodeAt(0) - 97, r = +sq[1];
+    return { x: flipped ? 7 - f : f, y: flipped ? r - 1 : 8 - r };
+  }
+
+  function render() {
+    const b = getBoard();
+    if (!b || !hint || !visible) { overlay.style.display = 'none'; panel.style.display = 'none'; return; }
+    const rect = b.getBoundingClientRect();
+    Object.assign(overlay.style, {
+      display: 'block', left: rect.left + 'px', top: rect.top + 'px', width: rect.width + 'px', height: rect.height + 'px',
+    });
+    const flipped = myColor() === 'b';
+    const a = squareXY(hint.uci.slice(0, 2), flipped), z = squareXY(hint.uci.slice(2, 4), flipped);
+    const color = hint.mine ? CONFIG.arrowColor : CONFIG.opponentArrowColor;
+
+    const from = overlay.querySelector('#sfHintFrom'), to = overlay.querySelector('#sfHintTo');
+    from.setAttribute('x', a.x); from.setAttribute('y', a.y); from.setAttribute('stroke', color);
+    to.setAttribute('x', z.x);   to.setAttribute('y', z.y);   to.setAttribute('stroke', color);
+
+    const dx = z.x - a.x, dy = z.y - a.y, len = Math.hypot(dx, dy) || 1, cut = 0.25;
+    const line = overlay.querySelector('#sfHintLine');
+    line.setAttribute('x1', a.x + 0.5); line.setAttribute('y1', a.y + 0.5);
+    line.setAttribute('x2', z.x + 0.5 - (dx / len) * cut); line.setAttribute('y2', z.y + 0.5 - (dy / len) * cut);
+    line.setAttribute('stroke', color);
+
+    panel.textContent = `${hint.mine ? 'Best' : 'Bot\'s best'}: ${hint.san}${hint.eval ? '  (' + hint.eval + ')' : ''}`;
+    Object.assign(panel.style, {
+      display: 'block', left: rect.left + 'px', top: Math.max(0, rect.top - 30) + 'px',
+      borderLeft: `4px solid ${color}`,
+    });
+  }
+  window.addEventListener('resize', render);
+  window.addEventListener('scroll', render, true);
+
+  // ---------- Main loop ----------
+  let running = true, busy = false, analysedFen = '';
+
+  async function tick() {
+    if (!running) return;
+    const fen = getFEN();
+    if (!fen) return;
+    syncTracker(fen);
+
+    if (fen !== analysedFen) {
+      if (hint && hint.fen !== fen) { hint = null; render(); }
+    }
+    if (gameOver()) { hint = null; render(); return; }
+
+    const side = fen.split(' ')[1], mine = side === myColor();
+    if (!mine && !CONFIG.showForOpponent) return;
+    if (busy || fen === analysedFen) { render(); return; }
+
+    busy = true; analysedFen = fen;
+    try {
+      const { move, score } = await analyse(fen);
+      if (!running || !move || move === '(none)') return;
+      if (getFEN() !== fen) { analysedFen = ''; return; }
+      hint = { fen, uci: move, san: toSAN(fen, move), eval: scoreText(score, side), mine };
+      log(`${mine ? 'Best move' : "Bot's best move"}: ${hint.san} (${move})${hint.eval ? ' eval ' + hint.eval : ''}`);
+      render();
+    } catch (e) {
+      console.error('[SF]', e);
+      analysedFen = '';
+    } finally {
+      busy = false;
+    }
+  }
+
+  const initial = getFEN();
+  if (tracker && initial && key(initial) !== key(START)) {
+    try { tracker = new Chess(initial); } catch {}
+  }
+
+  const timer = setInterval(tick, CONFIG.pollMs);
+  window.__sfHint = {
+    config: CONFIG,
+    toggle() { visible = !visible; render(); log(visible ? 'Hints shown.' : 'Hints hidden.'); },
+    pgn() {
+      const p = tracker ? tracker.pgn({ max_width: 80 }) : '(chess.js not loaded)';
+      console.log(p);
+      return p;
+    },
+    stop() {
+      running = false; clearInterval(timer); engine.terminate();
+      window.removeEventListener('resize', render);
+      window.removeEventListener('scroll', render, true);
+      overlay.remove(); panel.remove();
+      delete window.__sfHint;
+      log('Stopped.');
+    },
+  };
+  log(`Hint overlay running as ${myColor() === 'w' ? 'White' : 'Black'}. Toggle with __sfHint.toggle(), stop with __sfHint.stop()`);
+})();</script>
+
+<script type="text/plain" id="s-eruda">javascript:(function () { var script = document.createElement('script'); script.src="https://cdn.jsdelivr.net/npm/eruda"; document.body.append(script); script.onload = function () { eruda.init(); } })();</script>
+
+<script type="text/plain" id="s-coins">let save = JSON.parse(localStorage.getItem(`mjs-drift-boss-game-v1.0.2-dailyreward`));
+save.collectedCoin = 99999999999999999999999999999999999999999999999999;
+localStorage.setItem(`mjs-drift-boss-game-v1.0.2-dailyreward`, JSON.stringify(save));</script>
+
+<script>
+  const SCRIPTS = [
+    { name: 'Chess Bot', id: 's-chess' },
+    { name: 'Eruda Loader', id: 's-eruda' },
+    { name: 'Infinite Coins (Drift Boss)', id: 's-coins' },
+  ];
+
+  const list = document.getElementById('list');
+
+  async function copyText(text) {
+    try { await navigator.clipboard.writeText(text); return true; }
+    catch {
+      const ta = document.createElement('textarea');
+      ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select();
+      let ok = false;
+      try { ok = document.execCommand('copy'); } catch {}
+      ta.remove();
+      return ok;
+    }
+  }
+
+  SCRIPTS.forEach(s => {
+    const code = document.getElementById(s.id).textContent.replace(/^\n/, '');
+    const card = document.createElement('div');
+    card.className = 'card';
+
+    const head = document.createElement('div');
+    head.className = 'head';
+    const h2 = document.createElement('h2');
+    h2.textContent = s.name;
+    const btn = document.createElement('button');
+    btn.textContent = 'Copy';
+    btn.addEventListener('click', async () => {
+      const ok = await copyText(code);
+      btn.textContent = ok ? 'Copied!' : 'Copy failed';
+      btn.classList.add('done');
+      setTimeout(() => { btn.textContent = 'Copy'; btn.classList.remove('done'); }, 1500);
+    });
+    head.append(h2, btn);
+
+    const pre = document.createElement('pre');
+    pre.textContent = code;
+
+    card.append(head, pre);
+    list.appendChild(card);
+  });
+</script>
+</body>
+</html>
