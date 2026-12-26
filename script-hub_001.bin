@@ -1,0 +1,499 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Script Hub</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px 16px 48px; background: #14161a; color: #e8e8ea; font: 15px/1.5 system-ui, sans-serif; }
+  h1 { text-align: center; margin: 0 0 24px; font-size: 26px; }
+  .card { max-width: 820px; margin: 0 auto 20px; background: #1d2026; border: 1px solid #2c3038; border-radius: 12px; padding: 16px; }
+  .head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+  .head h2 { margin: 0; font-size: 18px; }
+  button { background: #81b64c; color: #10140a; border: 0; border-radius: 8px; padding: 8px 16px; font: 600 14px system-ui, sans-serif; cursor: pointer; }
+  button:active { transform: scale(0.97); }
+  button.done { background: #4c9ab6; }
+  pre { margin: 0; max-height: 220px; overflow: auto; background: #0f1114; border: 1px solid #2c3038; border-radius: 8px; padding: 12px; font: 12px/1.45 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-all; }
+</style>
+</head>
+<body>
+<h1>Script Hub</h1>
+<div id="list"></div>
+
+<script type="text/plain" id="s-chess">/* chess.com Stockfish 19.0.2 Lite overlay - mobile / Eruda build.
+   Computer games only. Paste everything into the Eruda Console and tap Execute.
+   __sfHint.stop()   __sfHint.toggle()   __sfHint.pgn() */
+(async () => {
+window.__sfHint?.stop?.();
+
+/* ---------- Config ---------- */
+const CONFIG = {
+  movetime: 1350,
+  skill: 20,
+  showForOpponent: false,
+  pollMs: 300,
+  minBoardPx: 160,
+  arrowColor: 'rgba(255, 170, 0, 0.85)',
+  opponentArrowColor: 'rgba(80, 160, 255, 0.75)',
+  engineBase: 'https://esm.sh/stockfish@19.0.2/bin/stockfish-19-lite-single',
+  chessJsUrls: [
+    'https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js',
+    'https://cdn.jsdelivr.net/npm/chess.js@0.10.3/chess.min.js',
+  ],
+};
+const log = (...a) => console.log('%c[SF]', 'color:#81b64c;font-weight:bold', ...a);
+const START = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+const key = f => f.split(' ').slice(0, 2).join(' ');
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/* ---------- Status box ---------- */
+const status = document.createElement('div');
+Object.assign(status.style, {
+  position: 'fixed', top: 'calc(12px + env(safe-area-inset-top, 0px))', left: '50%', transform: 'translateX(-50%)', zIndex: '2147483647',
+  padding: '8px 14px', borderRadius: '8px', font: 'bold 14px system-ui, sans-serif', color: '#fff',
+  background: '#222', boxShadow: '0 2px 12px rgba(0,0,0,.5)', pointerEvents: 'none', display: 'none',
+  maxWidth: '90vw', boxSizing: 'border-box', overflowWrap: 'anywhere',
+});
+document.body.appendChild(status);
+const say = (text, isError) => {
+  if (!status.isConnected) document.body.appendChild(status);
+  status.textContent = '[SF] ' + text;
+  status.style.background = isError ? '#a11' : '#222';
+  status.style.display = 'block';
+};
+
+let engine = null, running = true, hint = null, visible = true, busy = false, analysedFen = '';
+let Chess = null, tracker = null, pending = null, lastScore = null, onReady = null;
+
+try {
+/* ---------- Engine files (cached in Cache API) ---------- */
+const CACHE = 'sfhint-engine-v19.0.2';
+const FILES = {
+  js: {
+    name: 'stockfish-19-lite-single.js',
+    ok: buf => buf.byteLength > 10000 && new TextDecoder().decode(buf.slice(0, 200)).includes('Stockfish.js'),
+  },
+  wasm: {
+    name: 'stockfish-19-lite-single.wasm',
+    ok: buf => buf.byteLength > 100000 && new DataView(buf).getUint32(0) === 0x0061736d,
+  },
+};
+
+async function readCache(ext) {
+  try {
+    const c = await caches.open(CACHE);
+    const hit = await c.match('/engine.' + ext);
+    if (!hit) return null;
+    const buf = await hit.arrayBuffer();
+    return FILES[ext].ok(buf) ? buf : null;
+  } catch { return null; }
+}
+async function saveCache(ext, buf) {
+  try { const c = await caches.open(CACHE); await c.put('/engine.' + ext, new Response(new Blob([buf]))); } catch {}
+}
+
+/* No "accept" filter: Android greys out .wasm files when one is set. */
+const pickFile = ext => new Promise(resolve => {
+  const box = document.createElement('div');
+  Object.assign(box.style, {
+    position: 'fixed', zIndex: '2147483647', top: '90px', left: '5vw', width: '90vw', boxSizing: 'border-box',
+    padding: '14px', borderRadius: '8px', font: '16px system-ui, sans-serif', color: '#fff', background: '#222',
+  });
+  const text = document.createElement('div');
+  text.textContent = 'Engine download blocked. Download this file in another tab, then select it here:';
+  const link = document.createElement('a');
+  link.href = CONFIG.engineBase + '.' + ext + '?raw';
+  link.target = '_blank';
+  link.rel = 'noopener';
+  link.textContent = FILES[ext].name;
+  Object.assign(link.style, { display: 'block', padding: '10px 0', color: '#9fd46a', overflowWrap: 'anywhere' });
+  const input = document.createElement('input');
+  input.type = 'file';
+  Object.assign(input.style, { font: '16px system-ui, sans-serif', maxWidth: '100%', color: '#fff' });
+  input.onchange = async () => {
+    const file = input.files[0];
+    if (!file) return;
+    const buf = await file.arrayBuffer();
+    if (!FILES[ext].ok(buf)) { text.textContent = 'Wrong file. Select ' + FILES[ext].name + ':'; return; }
+    await saveCache(ext, buf);
+    box.remove(); resolve(buf);
+  };
+  box.append(text, link, input);
+  document.body.appendChild(box);
+});
+
+async function loadFile(ext) {
+  const saved = await readCache(ext);
+  if (saved) return saved;
+  let why;
+  try {
+    const res = await fetch(CONFIG.engineBase + '.' + ext + '?raw');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const buf = await res.arrayBuffer();
+    if (!FILES[ext].ok(buf)) throw new Error('unexpected file contents');
+    await saveCache(ext, buf);
+    return buf;
+  } catch (e) { why = e.message; }
+  console.warn('[SF] Engine .' + ext + ' download failed: ' + why);
+  say('Engine .' + ext + ' download failed (' + why + '). Use the picker below.', true);
+  return pickFile(ext);
+}
+
+/* The page sends the .wasm bytes in; the engine's own fetch() is answered with them. */
+const WORKER_PRELUDE = `
+let resolveWasm;
+const wasmReady = new Promise(r => { resolveWasm = r; });
+self.addEventListener('message', function onWasm(e) {
+  if (!e.data || !e.data.sfWasm) return;
+  resolveWasm(e.data.sfWasm);
+  self.removeEventListener('message', onWasm);
+  e.stopImmediatePropagation();
+});
+self.fetch = async () => new Response(await wasmReady, { headers: { 'Content-Type': 'application/wasm' } });
+`;
+
+say('Loading Stockfish 19.0.2 Lite…');
+const engineJs = await loadFile('js');
+const wasm = await loadFile('wasm');
+say('Starting Stockfish…');
+
+const workerUrl = URL.createObjectURL(new Blob([WORKER_PRELUDE, '\n', engineJs], { type: 'text/javascript' }));
+engine = new Worker(workerUrl);
+URL.revokeObjectURL(workerUrl);
+
+engine.onmessage = e => {
+  const line = typeof e.data === 'string' ? e.data : '';
+  if (line === 'readyok' && onReady) onReady();
+  const m = !/(upper|lower)bound/.test(line) && line.match(/score (cp|mate) (-?\d+)/);
+  if (m) lastScore = { type: m[1], value: +m[2] };
+  if (line.startsWith('bestmove') && pending) { const r = pending; pending = null; r({ move: line.split(' ')[1], score: lastScore }); }
+};
+const send = c => engine.postMessage(c);
+send('uci');
+send(`setoption name Skill Level value ${CONFIG.skill}`);
+await new Promise((resolve, reject) => {
+  const fail = why => { try { engine.terminate(); } catch {} reject(new Error('[SF] Stockfish did not start: ' + why)); };
+  const timeout = setTimeout(() => fail('no answer after 60 s'), 60000);
+  engine.onerror = e => { clearTimeout(timeout); fail(e.message || 'worker blocked'); };
+  onReady = () => { clearTimeout(timeout); engine.onerror = null; resolve(); };
+  engine.postMessage({ sfWasm: wasm }, [wasm]);
+  send('isready');
+});
+say('Stockfish ready.');
+log('Stockfish ready.');
+
+const analyse = (fen, ms) => new Promise(resolve => {
+  pending = resolve; lastScore = null;
+  send('position fen ' + fen);
+  send('go movetime ' + ms);
+});
+
+/* ---------- chess.js ---------- */
+for (const url of CONFIG.chessJsUrls) {
+  try {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    Chess = new Function('define', 'exports', 'module', (await res.text()) + '\nreturn Chess;')();
+    tracker = new Chess();
+    break;
+  } catch (e) { Chess = null; console.warn('[SF] chess.js failed from ' + url.split('/')[2] + ': ' + e.message); }
+}
+if (!Chess) console.warn('[SF] chess.js unavailable; moves shown as e2e4.');
+
+/* ---------- Board ---------- */
+function getBoard() {
+  const all = [...document.querySelectorAll('wc-chess-board, chess-board')]
+    .filter(el => el.getBoundingClientRect().width >= CONFIG.minBoardPx);
+  if (!all.length) return null;
+  return all.sort((a, b) => {
+    const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+    return rb.width * rb.height - ra.width * ra.height;
+  })[0];
+}
+
+function myColor() {
+  const b = getBoard();
+  if (!b) return null;
+  try {
+    const p = b.game.getPlayingAs();
+    if (p === 1) return 'w';
+    if (p === 2) return 'b';
+    if (p === 0) return null;
+  } catch {}
+  return b.classList.contains('flipped') ? 'b' : 'w';
+}
+const flippedBoard = b => ((myColor() ?? (b.classList.contains('flipped') ? 'b' : 'w')) === 'b');
+
+const sqOf = el => (el.className.match(/square-(\d)(\d)/) || []).slice(1).map(Number);
+const pieceLetter = el => {
+  for (const c of el.classList) if (/^[wb][pnbrqk]$/.test(c)) return c[0] === 'w' ? c[1].toUpperCase() : c[1];
+  return '';
+};
+
+function fenFromDom(b) {
+  const grid = Array.from({ length: 8 }, () => Array(8).fill(null));
+  let count = 0;
+  b.querySelectorAll('.piece').forEach(el => {
+    const t = pieceLetter(el), [f, r] = sqOf(el);
+    if (!t || !f) return;
+    grid[8 - r][f - 1] = t;
+    count++;
+  });
+  if (!count) return null;
+  const rows = grid.map(row => {
+    let s = '', n = 0;
+    for (const c of row) { if (!c) n++; else { if (n) s += n; n = 0; s += c; } }
+    return s + (n || '');
+  }).join('/');
+  let turn = 'w';
+  b.querySelectorAll('.highlight:not(.premove)').forEach(h => {
+    const [f, r] = sqOf(h);
+    const p = f && grid[8 - r][f - 1];
+    if (p) turn = p === p.toUpperCase() ? 'b' : 'w';
+  });
+  let c = '';
+  if (grid[7][4] === 'K') { if (grid[7][7] === 'R') c += 'K'; if (grid[7][0] === 'R') c += 'Q'; }
+  if (grid[0][4] === 'k') { if (grid[0][7] === 'r') c += 'k'; if (grid[0][0] === 'r') c += 'q'; }
+  return `${rows} ${turn} ${c || '-'} - 0 1`;
+}
+
+function getFEN() {
+  const b = getBoard();
+  if (!b) return null;
+  try { const f = b.game.getFEN(); if (f) return f; } catch {}
+  return fenFromDom(b);
+}
+
+function sideToMove(b, fen) {
+  try { const t = b.game.getTurn(); if (t === 'w' || t === 'b') return t; } catch {}
+  const clock = document.querySelector('.clock-player-turn');
+  if (clock) return clock.classList.contains('clock-black') ? 'b' : 'w';
+  return fen.split(' ')[1];
+}
+
+const gameOver = () => {
+  const b = getBoard();
+  if (b) { try { if (b.game.isGameOver()) return true; } catch {} }
+  return !!document.querySelector('.game-over-modal-content, .modal-game-over-component');
+};
+
+function syncTracker(fen) {
+  if (!tracker || !fen) return;
+  const target = key(fen);
+  if (key(tracker.fen()) === target) return;
+  if (target === key(START)) { tracker = new Chess(); return; }
+  const tryMoves = depth => {
+    for (const m of tracker.moves({ verbose: true })) {
+      tracker.move(m);
+      if (key(tracker.fen()) === target) return true;
+      if (depth > 1 && tryMoves(depth - 1)) return true;
+      tracker.undo();
+    }
+    return false;
+  };
+  if (tryMoves(1) || tryMoves(2)) return;
+  try { tracker = new Chess(fen); } catch { tracker = null; }
+}
+
+function toSAN(fen, uci) {
+  if (!Chess) return uci;
+  try {
+    const c = new Chess(fen);
+    const m = c.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] || 'q' });
+    return m ? m.san : uci;
+  } catch { return uci; }
+}
+
+function scoreText(score, side) {
+  if (!score) return '';
+  const sign = side === 'w' ? 1 : -1;
+  if (score.type === 'mate') { const v = score.value * sign; return v > 0 ? `M${v}` : `-M${-v}`; }
+  const v = (score.value * sign) / 100;
+  return (v > 0 ? '+' : '') + v.toFixed(2);
+}
+
+
+/* ---------- Overlay ---------- */
+const NS = 'http://www.w3.org/2000/svg';
+const overlay = document.createElementNS(NS, 'svg');
+overlay.setAttribute('viewBox', '0 0 8 8');
+Object.assign(overlay.style, { position: 'fixed', pointerEvents: 'none', zIndex: 9999, display: 'none' });
+overlay.innerHTML = `<defs><marker id="sfHintHead" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="3" markerHeight="3" orient="auto"><path id="sfHintHeadPath" d="M0,0 L10,5 L0,10 z" fill="#ffaa00"></path></marker></defs>
+<rect id="sfHintFrom" width="1" height="1" fill="none" stroke-width="0.06"></rect>
+<rect id="sfHintTo" width="1" height="1" fill="none" stroke-width="0.06"></rect>
+<line id="sfHintLine" stroke-width="0.16" stroke-linecap="round" marker-end="url(#sfHintHead)"></line>`;
+document.body.appendChild(overlay);
+
+const panel = document.createElement('div');
+Object.assign(panel.style, {
+  position: 'fixed', zIndex: 10000, pointerEvents: 'none', padding: '4px 10px', borderRadius: '6px',
+  font: 'bold 15px system-ui, sans-serif', color: '#fff', background: 'rgba(0,0,0,0.75)', display: 'none',
+  whiteSpace: 'nowrap',
+});
+document.body.appendChild(panel);
+
+/* Touch buttons, bottom left (Eruda's own button sits bottom right). */
+const controls = document.createElement('div');
+Object.assign(controls.style, {
+  position: 'fixed', zIndex: 10000, left: '8px', bottom: 'calc(72px + env(safe-area-inset-bottom, 0px))', display: 'flex', gap: '6px',
+});
+const addButton = (label, onTap) => {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.textContent = label;
+  Object.assign(btn.style, {
+    minWidth: '56px', minHeight: '44px', padding: '0 12px', border: '0', borderRadius: '8px', opacity: '0.8',
+    font: 'bold 14px system-ui, sans-serif', color: '#fff', background: '#222', touchAction: 'manipulation',
+  });
+  btn.addEventListener('click', onTap);
+  controls.appendChild(btn);
+  return btn;
+};
+const toggleBtn = addButton('Hide', () => window.__sfHint.toggle());
+addButton('Stop', () => window.__sfHint.stop());
+document.body.appendChild(controls);
+
+const xy = (sq, flipped) => {
+  const f = sq.charCodeAt(0) - 97, r = +sq[1];
+  return { x: flipped ? 7 - f : f, y: flipped ? r - 1 : 8 - r };
+};
+
+function render() {
+  const b = getBoard();
+  if (!b || !hint || !visible) { overlay.style.display = 'none'; panel.style.display = 'none'; return; }
+  const rect = b.getBoundingClientRect();
+  Object.assign(overlay.style, { display: 'block', left: rect.left + 'px', top: rect.top + 'px', width: rect.width + 'px', height: rect.height + 'px' });
+  const flipped = flippedBoard(b);
+  const a = xy(hint.uci.slice(0, 2), flipped), z = xy(hint.uci.slice(2, 4), flipped);
+  const color = hint.mine ? CONFIG.arrowColor : CONFIG.opponentArrowColor;
+  overlay.querySelector('#sfHintHeadPath').setAttribute('fill', color);
+  const from = overlay.querySelector('#sfHintFrom'), to = overlay.querySelector('#sfHintTo');
+  from.setAttribute('x', a.x); from.setAttribute('y', a.y); from.setAttribute('stroke', color);
+  to.setAttribute('x', z.x); to.setAttribute('y', z.y); to.setAttribute('stroke', color);
+  const dx = z.x - a.x, dy = z.y - a.y, len = Math.hypot(dx, dy) || 1;
+  const line = overlay.querySelector('#sfHintLine');
+  line.setAttribute('x1', a.x + 0.5); line.setAttribute('y1', a.y + 0.5);
+  line.setAttribute('x2', z.x + 0.5 - (dx / len) * 0.25); line.setAttribute('y2', z.y + 0.5 - (dy / len) * 0.25);
+  line.setAttribute('stroke', color);
+  panel.textContent = `${hint.mine ? 'Best' : "Opponent's best"}: ${hint.san}${hint.eval ? '  (' + hint.eval + ')' : ''}${hint.premove ? '  · premove queued' : ''}`;
+  Object.assign(panel.style, { display: 'block', left: rect.left + 'px', top: Math.max(0, rect.top - 30) + 'px', borderLeft: `4px solid ${color}` });
+}
+const onView = () => render();
+window.addEventListener('resize', onView);
+window.addEventListener('scroll', onView, true);
+window.visualViewport?.addEventListener('resize', onView);
+
+/* ---------- Loop ---------- */
+async function tick() {
+  if (!running) return;
+  const b = getBoard();
+  if (!b) { if (hint) { hint = null; render(); } analysedFen = ''; return; }
+  const fen = getFEN();
+  if (!fen) return;
+  syncTracker(fen);
+  if (gameOver()) { if (hint) { hint = null; render(); } return; }
+  if (hint && hint.fen !== fen) { hint = null; render(); }
+
+  const me = myColor();
+  const side = sideToMove(b, fen);
+  const mine = me === null ? true : side === me;
+  if (!mine && !CONFIG.showForOpponent) { if (hint) { hint = null; render(); } return; }
+  if (busy || fen === analysedFen) { render(); return; }
+
+  busy = true; analysedFen = fen;
+  try {
+    const { move, score } = await analyse(fen, CONFIG.movetime);
+    if (getFEN() !== fen) { analysedFen = ''; return; }
+    hint = { fen, uci: move, san: toSAN(fen, move), eval: scoreText(score, side), mine, premove: !!b.querySelector('.premove') };
+    log(`${mine ? 'Best' : "Opponent's best"}: ${hint.san} (${move})${hint.eval ? ' eval ' + hint.eval : ''}`);
+    render();
+  } catch (e) { console.error('[SF]', e); analysedFen = ''; }
+  finally { busy = false; }
+}
+
+const initial = getFEN();
+if (tracker && initial && key(initial) !== key(START)) { try { tracker = new Chess(initial); } catch {} }
+const timer = setInterval(tick, CONFIG.pollMs);
+
+window.__sfHint = {
+  config: CONFIG,
+  toggle() { visible = !visible; toggleBtn.textContent = visible ? 'Hide' : 'Show'; render(); log(visible ? 'Hints shown.' : 'Hints hidden.'); },
+  pgn() { const p = tracker ? tracker.pgn({ max_width: 80 }) : '(chess.js not loaded)'; console.log(p); return p; },
+  stop() {
+    running = false; clearInterval(timer); try { engine?.terminate(); } catch {}
+    window.removeEventListener('resize', onView);
+    window.removeEventListener('scroll', onView, true);
+    window.visualViewport?.removeEventListener('resize', onView);
+    overlay.remove(); panel.remove(); controls.remove(); status.remove();
+    log('Stopped.');
+  },
+};
+say('Running.');
+log('Running. Toggle: __sfHint.toggle()  Stop: __sfHint.stop()');
+setTimeout(() => { if (running && status.isConnected) status.style.display = 'none'; }, 6000);
+
+} catch (e) {
+  console.error('[SF]', e);
+  say('Engine failed: ' + e.message, true);
+  try { engine?.terminate(); } catch {}
+}
+})();</script>
+
+<script type="text/plain" id="s-eruda">javascript:(function () { var script = document.createElement('script'); script.src="https://cdn.jsdelivr.net/npm/eruda"; document.body.append(script); script.onload = function () { eruda.init(); } })();</script>
+
+<script type="text/plain" id="s-coins">let save = JSON.parse(localStorage.getItem(`mjs-drift-boss-game-v1.0.2-dailyreward`));
+save.collectedCoin = 99999999999999999999999999999999999999999999999999;
+localStorage.setItem(`mjs-drift-boss-game-v1.0.2-dailyreward`, JSON.stringify(save));</script>
+
+<script>
+  const SCRIPTS = [
+    { name: 'Chess Bot', id: 's-chess' },
+    { name: 'Eruda Loader', id: 's-eruda' },
+    { name: 'Infinite Coins (Drift Boss)', id: 's-coins' },
+  ];
+
+  const list = document.getElementById('list');
+
+  async function copyText(text) {
+    try { await navigator.clipboard.writeText(text); return true; }
+    catch {
+      const ta = document.createElement('textarea');
+      ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select();
+      let ok = false;
+      try { ok = document.execCommand('copy'); } catch {}
+      ta.remove();
+      return ok;
+    }
+  }
+
+  SCRIPTS.forEach(s => {
+    const code = document.getElementById(s.id).textContent.replace(/^\n/, '');
+    const card = document.createElement('div');
+    card.className = 'card';
+
+    const head = document.createElement('div');
+    head.className = 'head';
+    const h2 = document.createElement('h2');
+    h2.textContent = s.name;
+    const btn = document.createElement('button');
+    btn.textContent = 'Copy';
+    btn.addEventListener('click', async () => {
+      const ok = await copyText(code);
+      btn.textContent = ok ? 'Copied!' : 'Copy failed';
+      btn.classList.add('done');
+      setTimeout(() => { btn.textContent = 'Copy'; btn.classList.remove('done'); }, 1500);
+    });
+    head.append(h2, btn);
+
+    const pre = document.createElement('pre');
+    pre.textContent = code;
+
+    card.append(head, pre);
+    list.appendChild(card);
+  });
+</script>
+</body>
+</html>
